@@ -9,18 +9,10 @@ summary, and stops before the user goal is actually finished.
 
 Taskmaster is built around one idea: progress is not completion.
 
-- Evidence over narrative:
-  The agent should not be allowed to stop based on a convincing summary alone.
-  Completion must be explicit and machine-checkable.
-- Same-session recovery:
-  When a turn is incomplete, the right move is to continue in the same running
-  session, not restart from scratch.
-- Goal re-anchoring:
-  Compliance prompts force the model back to the user’s actual request, not its
-  own local notion of “good enough”.
-- Automation-safe signaling:
-  A deterministic done token makes completion parseable for wrappers and
-  CI-style flows.
+- Evidence over narrative: The agent should not be allowed to stop based on a convincing summary alone. Completion must be explicit and machine-checkable.
+- Same-session recovery: When a turn is incomplete, the right move is to continue in the same running session, not restart from scratch.
+- Goal re-anchoring: Compliance prompts force the model back to the user's actual request, not its own local notion of "good enough".
+- Automation-safe signaling: A deterministic done token makes completion parseable for wrappers and CI-style flows.
 
 ## Core Contract
 
@@ -31,124 +23,37 @@ TASKMASTER_DONE::<session_id>
 ```
 
 If that token is missing at stop time, Taskmaster blocks stop and pushes the
-current turn to continue. Codex monitoring stays active for later turns in the
-same long-lived session.
+current turn to continue.
 
 ### Enforcement Prompt
 
-Taskmaster uses one shared compliance prompt for both Codex and Claude.
+Taskmaster uses one shared compliance prompt for all agents.
 
-- Codex: the wrapper/injector path injects this shared prompt back into the
-  same running session when stop conditions are not met.
-- Claude: the Stop hook returns this same shared prompt as the block reason.
+The prompt lives in `taskmaster-compliance-prompt.sh` and enforces:
 
-The shared prompt source lives in `taskmaster-compliance-prompt.sh`.
+1. **Goal confrontation** — write out the user's stated goal verbatim, answer yes/no on whether it's achieved
+2. **Re-read original messages** — list every discrete request
+3. **Check task plan** — walk through each step including verification steps
+4. **Check for errors or incomplete work** — fix everything that failed
+5. **Check for loose ends** — TODOs, placeholder code, missing tests
+6. **Never declare a blocker and stop** — try different approaches
+7. **DO NOT NARRATE — EXECUTE** — if work remains, just do it
 
-## How It Works
-
-- Codex path:
-  - Runs through a wrapper (`codex` shim / `codex-taskmaster` launcher).
-  - Enables Codex session logs.
-  - Watches `task_complete` / `turn_complete` events.
-  - If done token is missing, injects a continuation prompt into the same
-    running Codex process via expect PTY.
-  - A done token suppresses injection for that completed turn only; it does
-    not permanently disable Taskmaster for future turns in the same session.
-- Claude path:
-  - Registers a `Stop` command hook.
-  - Hook runs `check-completion.sh`.
-  - If done token is missing, the stop is blocked with corrective feedback.
-
-## Install
-
-```bash
-bash ~/.codex/skills/taskmaster/install.sh
+When AND ONLY when everything is genuinely 100% done (or explicitly deprioritized by the user), include:
+```text
+TASKMASTER_DONE::<session_id>
 ```
 
-Auto-detection behavior:
-- Installs Codex integration when `codex` or `~/.codex` exists.
-- Installs Claude integration when `claude` or `~/.claude` exists.
-- If both are present, installs both.
-- If neither is detected, defaults to both.
+## Adapters
 
-Optional target override:
+Adapter implementations for different coding agents:
 
-```bash
-TASKMASTER_INSTALL_TARGET=codex bash ~/.codex/skills/taskmaster/install.sh
-TASKMASTER_INSTALL_TARGET=claude bash ~/.codex/skills/taskmaster/install.sh
-TASKMASTER_INSTALL_TARGET=both bash ~/.codex/skills/taskmaster/install.sh
-```
-
-Installed artifacts:
-- Codex:
-  - `~/.codex/skills/taskmaster/`
-  - `~/.codex/bin/codex-taskmaster`
-  - `~/.codex/bin/codex` (shim to Taskmaster wrapper)
-- Claude:
-  - `~/.claude/skills/taskmaster/`
-  - `~/.claude/hooks/taskmaster-check-completion.sh`
-  - Stop-hook entry added to `~/.claude/settings.json`
-
-## Usage
-
-### Codex
-
-Run normally:
-
-```bash
-codex [args]
-```
-
-Explicit alias is also available:
-
-```bash
-codex-taskmaster [args]
-```
-
-Interactive resume is also supported:
-
-```bash
-codex resume [session-or-thread]
-```
-
-### Claude
-
-Run Claude normally after install. Taskmaster hook enforcement is automatic.
+| Adapter | Status    | Description                                                  |
+|---------|-----------|--------------------------------------------------------------|
+| codex   | Complete  | expect PTY bridge + session log polling                     |
+| claude  | Complete  | Stop hook integration (via `check-completion.sh`)           |
+| opencode| WIP       | Wrapper script with subprocess timeout and output scanning  |
 
 ## Configuration
 
-- `TASKMASTER_MAX` (default `0`):
-  - Limits stop-block warnings in hook checks.
-  - `0` means unlimited warnings.
-
-## Uninstall
-
-```bash
-bash ~/.codex/skills/taskmaster/uninstall.sh
-```
-
-Auto-detection behavior mirrors install and removes Taskmaster from detected
-Codex/Claude environments.
-
-Optional target override:
-
-```bash
-TASKMASTER_UNINSTALL_TARGET=codex bash ~/.codex/skills/taskmaster/uninstall.sh
-TASKMASTER_UNINSTALL_TARGET=claude bash ~/.codex/skills/taskmaster/uninstall.sh
-TASKMASTER_UNINSTALL_TARGET=both bash ~/.codex/skills/taskmaster/uninstall.sh
-```
-
-## Requirements
-
-- `bash`
-- `jq`
-- Codex integration:
-  - Codex CLI
-  - `expect`
-- Claude integration:
-  - Claude Code with `Stop` hooks enabled
-  - `python3` (for install/uninstall settings updates)
-
-## License
-
-MIT
+- `TASKMASTER_MAX` (default `0`): Max number of blocks before allowing stop. `0` = infinite.
