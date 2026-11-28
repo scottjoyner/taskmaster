@@ -70,7 +70,9 @@ fi
 if [[ -z "$PROMPT" ]]; then
   echo "Missing --prompt." >&2; exit 4
 fi
-if [[ ! "$MAX_ATTEMPTS" =~ ^[0-9]+$ ]]; then
+# Only canonical decimal integers: values like "08" would fail bash's
+# arithmetic base parsing and silently turn the retry bound into unlimited.
+if [[ ! "$MAX_ATTEMPTS" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "TASKMASTER_MAX must be a non-negative integer (got: $MAX_ATTEMPTS)." >&2
   exit 4
 fi
