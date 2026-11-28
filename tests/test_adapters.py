@@ -20,6 +20,7 @@ TASK_ADAPTER = REPO_ROOT / "adapters" / "opencode-task.sh"
 BATCH_ADAPTER = REPO_ROOT / "adapters" / "task-run.sh"
 CODEX_WRAPPER = REPO_ROOT / "run-taskmaster-codex.sh"
 CHECK_COMPLETION = REPO_ROOT / "check-completion.sh"
+HOOK_CHECK_COMPLETION = REPO_ROOT / "hooks" / "check-completion.sh"
 
 SKIP_ENV_KEYS = (
     "TASKMASTER_MAX",
@@ -139,7 +140,7 @@ def run(args: list[object], env: dict[str, str], timeout: int = 15) -> subproces
 
 
 @pytest.mark.parametrize(
-    "script", [TASK_ADAPTER, BATCH_ADAPTER, CODEX_WRAPPER, CHECK_COMPLETION]
+    "script", [TASK_ADAPTER, BATCH_ADAPTER, CODEX_WRAPPER, CHECK_COMPLETION, HOOK_CHECK_COMPLETION]
 )
 def test_shell_syntax_and_executable_bit(script: Path) -> None:
     assert os.access(script, os.X_OK), f"{script.name} is not executable"
@@ -501,9 +502,11 @@ def hook_env(tmp_path: Path) -> dict[str, str]:
     return env
 
 
-def run_hook(payload: dict, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def run_hook(
+    payload: dict, env: dict[str, str], script: Path = CHECK_COMPLETION
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [str(CHECK_COMPLETION)],
+        [str(script)],
         input=json.dumps(payload),
         env=env,
         text=True,
@@ -671,3 +674,85 @@ def test_check_completion_skips_short_subagent_transcripts(tmp_path: Path) -> No
     assert result.returncode == 0
     assert result.stdout.strip() == ""
     assert not (tmp_path / "taskmaster" / "sub").exists()
+
+
+def install_hook_variant(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """Copy the installed hook into a tmp skill tree with a stubbed prompt source."""
+    env = base_env(tmp_path)
+    skill = tmp_path / "installed-skill"
+    (skill / "hooks").mkdir(parents=True)
+    hook = skill / "hooks" / "check-completion.sh"
+    shutil.copy2(HOOK_CHECK_COMPLETION, hook)
+    hook.chmod(0o755)
+    write_script(
+        skill / "taskmaster-compliance-prompt.sh",
+        "build_taskmaster_compliance_prompt() { printf 'stub guard\\n'; }\n",
+    )
+    return hook, env
+
+
+@pytest.mark.parametrize("bad_value", ["08", "abc", "-1", "1.5"])
+def test_installed_check_completion_rejects_non_canonical_max(
+    tmp_path: Path, bad_value: str
+) -> None:
+    """The installed hook must fail before creating a counter or reading input."""
+    hook, env = install_hook_variant(tmp_path)
+    env["TASKMASTER_MAX"] = bad_value
+    payload = {
+        "session_id": "installed-bad-max",
+        "transcript_path": str(tmp_path / "missing-transcript.jsonl"),
+        "last_assistant_message": "not done",
+    }
+
+    result = run_hook(payload, env, hook)
+
+    assert result.returncode == 4
+    assert "TASKMASTER_MAX must be a non-negative integer" in result.stderr
+    assert result.stdout.strip() == ""
+    assert not (tmp_path / "taskmaster").exists(), "invalid max must be rejected before any side effect"
+
+
+@pytest.mark.skipif(not JQ_AVAILABLE, reason="jq required by check-completion.sh")
+def test_installed_check_completion_zero_max_keeps_blocking(tmp_path: Path) -> None:
+    hook, env = install_hook_variant(tmp_path)
+    env["TASKMASTER_MAX"] = "0"
+    transcript = tmp_path / "transcript.jsonl"
+    make_transcript(transcript, None)
+    payload = {
+        "session_id": "installed-unbounded",
+        "transcript_path": str(transcript),
+        "last_assistant_message": "not done",
+    }
+
+    for attempt in (1, 2):
+        decision = json.loads(run_hook(payload, env, hook).stdout)
+        assert decision["decision"] == "block"
+        assert f"({attempt})" in decision["reason"]
+        assert f"({attempt}/" not in decision["reason"]
+        assert (tmp_path / "taskmaster" / "installed-unbounded").read_text().strip() == str(attempt)
+
+
+@pytest.mark.skipif(not JQ_AVAILABLE, reason="jq required by check-completion.sh")
+@pytest.mark.parametrize("max_blocks", [1, 4])
+def test_installed_check_completion_canonical_max_bound_still_fires(
+    tmp_path: Path, max_blocks: int
+) -> None:
+    hook, env = install_hook_variant(tmp_path)
+    env["TASKMASTER_MAX"] = str(max_blocks)
+    transcript = tmp_path / "transcript.jsonl"
+    make_transcript(transcript, None)
+    payload = {
+        "session_id": f"installed-bounded-{max_blocks}",
+        "transcript_path": str(transcript),
+        "last_assistant_message": "not done",
+    }
+
+    for attempt in range(1, max_blocks):
+        decision = json.loads(run_hook(payload, env, hook).stdout)
+        assert decision["decision"] == "block"
+        assert f"({attempt}/{max_blocks})" in decision["reason"]
+
+    final = run_hook(payload, env, hook)
+    assert final.returncode == 0
+    assert final.stdout.strip() == ""
+    assert not (tmp_path / "taskmaster" / f"installed-bounded-{max_blocks}").exists()
