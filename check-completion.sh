@@ -10,6 +10,15 @@
 #
 set -euo pipefail
 
+# Only canonical decimal integers: values like "08" fail bash's arithmetic
+# base parsing, making the `[ "$MAX" -gt 0 ]` checks silently false and
+# turning the block bound into an unlimited loop.
+MAX=${TASKMASTER_MAX:-0}
+if [[ ! "$MAX" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo "TASKMASTER_MAX must be a non-negative integer (got: $MAX)." >&2
+  exit 4
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck disable=SC1091
 source "$SCRIPT_DIR/taskmaster-compliance-prompt.sh"
@@ -35,7 +44,6 @@ fi
 COUNTER_DIR="${TMPDIR:-/tmp}/taskmaster"
 mkdir -p "$COUNTER_DIR"
 COUNTER_FILE="${COUNTER_DIR}/${SESSION_ID}"
-MAX=${TASKMASTER_MAX:-0}
 
 COUNT=0
 if [ -f "$COUNTER_FILE" ]; then
