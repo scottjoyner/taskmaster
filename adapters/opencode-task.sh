@@ -3,7 +3,8 @@
 # Taskmaster adapter for OpenCode CLI.
 #
 # Wraps `opencode run` with the TASKMASTER_DONE completion contract.
-# If a task does not emit the done signal, it is retried up to TASKMASTER_MAX times.
+# If a task does not emit the done signal, it is retried up to TASKMASTER_MAX
+# times (default: 3 attempts; 0 opts in to unlimited attempts).
 #
 # Usage:
 #   opencode-task.sh --task-id <id> --prompt "<user request>" [--timeout <seconds>] \
@@ -11,14 +12,14 @@
 #
 # Exit codes:
 #   0 = done signal emitted and detected
-#   1 = task failed (no done signal after max retries, or opencode crashed)
-#   2 = invalid usage
+#   1 = task failed (no done signal after max attempts, or opencode crashed)
+#   4 = invalid usage
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-TASKMASTER_DONE_PREFIX="TASKMASTER_DONE"
-MAX_RETRIES="${TASKMASTER_MAX:-0}"
+DONE_PREFIX="TASKMASTER_DONE"
+MAX_ATTEMPTS="${TASKMASTER_MAX:-3}"
 TIMEOUT=300
 WORKDIR=""
 VARIANT="minimal"
@@ -37,19 +38,29 @@ Options:
   --workdir    Working directory for the opencode run
   --variant    Reasoning effort level: minimal, high, max (default: minimal)
   --model      Override model (e.g., openrouter/anthropic/claude-sonnet-4)
+Environment:
+  TASKMASTER_MAX  Maximum attempts (default: 3; 0 = unlimited)
 USAGE
+}
+
+need_value() {
+  if [[ $# -lt 2 ]]; then
+    printf 'Missing value for %s.\n' "$1" >&2
+    exit 4
+  fi
+  VALUE="$2"
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --task-id)     TASK_ID="$2"; shift 2 ;;
-    --prompt)      PROMPT="$2"; shift 2 ;;
-    --timeout)     TIMEOUT="$2"; shift 2 ;;
-    --workdir)     WORKDIR="$2"; shift 2 ;;
-    --variant)     VARIANT="$2"; shift 2 ;;
-    --model)       MODEL="$2"; shift 2 ;;
-    -h|--help)     usage; exit 0 ;;
-    *)             echo "Unknown argument: $1" >&2; exit 4 ;;
+    --task-id)  need_value "$@"; TASK_ID="$VALUE"; shift 2 ;;
+    --prompt)   need_value "$@"; PROMPT="$VALUE"; shift 2 ;;
+    --timeout)  need_value "$@"; TIMEOUT="$VALUE"; shift 2 ;;
+    --workdir)  need_value "$@"; WORKDIR="$VALUE"; shift 2 ;;
+    --variant)  need_value "$@"; VARIANT="$VALUE"; shift 2 ;;
+    --model)    need_value "$@"; MODEL="$VALUE"; shift 2 ;;
+    -h|--help)  usage; exit 0 ;;
+    *)          echo "Unknown argument: $1" >&2; exit 4 ;;
   esac
 done
 
@@ -59,10 +70,14 @@ fi
 if [[ -z "$PROMPT" ]]; then
   echo "Missing --prompt." >&2; exit 4
 fi
+if [[ ! "$MAX_ATTEMPTS" =~ ^[0-9]+$ ]]; then
+  echo "TASKMASTER_MAX must be a non-negative integer (got: $MAX_ATTEMPTS)." >&2
+  exit 4
+fi
 
-DONE_SIGNAL="${TASKMASTER_DONE_PREFIX}::${TASK_ID}"
+DONE_SIGNAL="${DONE_PREFIX}::${TASK_ID}"
 
-# Source the compliance prompt for retry feedback
+# Source the compliance prompt for retry feedback.
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/../taskmaster-compliance-prompt.sh" 2>/dev/null || true
 
@@ -71,72 +86,69 @@ is_done() {
   [[ -n "$text" ]] && grep -qF "${DONE_SIGNAL}" <<<"$text"
 }
 
-# Check if opencode is available
 if ! command -v opencode >/dev/null 2>&1; then
   echo "opencode CLI not found in PATH." >&2
   exit 1
 fi
 
-# Build the model flag
-MODEL_FLAG=""
-if [[ -n "$MODEL" ]]; then
-  MODEL_FLAG="--model $MODEL"
-fi
+CMD=()
+build_cmd() {
+  CMD=(opencode run "$1")
+  if [[ -n "$VARIANT" ]]; then CMD+=(--variant "$VARIANT"); fi
+  if [[ -n "$MODEL" ]]; then CMD+=(--model "$MODEL"); fi
+}
 
-# Build variant flag
-VARIANT_FLAG="--variant $VARIANT"
-
-# Run with retries
-RETRY=0
-LAST_OUTPUT=""
-
-while true; do
-  RETRY=$((RETRY + 1))
-  
-  # Print status
-  if [[ "$MAX_RETRIES" -gt 0 ]]; then
-    printf '[TASKMASTER (%d/%d)] Running task %s: %s\n' \
-      "$RETRY" "$MAX_RETRIES" "$TASK_ID" "${PROMPT:0:80}" >&2
-  else
-    printf '[TASKMASTER] Running task %s (attempt %d): %s\n' \
-      "$TASK_ID" "$RETRY" "${PROMPT:0:80}" >&2
-  fi
-
-  # Execute opencode run with timeout
-  WORKDIR_FLAG=""
+run_attempt() {
   if [[ -n "$WORKDIR" ]]; then
-    WORKDIR_FLAG="cd $WORKDIR && "
+    ( cd "$WORKDIR" && timeout "$TIMEOUT" "${CMD[@]}" 2>&1 )
+  else
+    timeout "$TIMEOUT" "${CMD[@]}" 2>&1
+  fi
+}
+
+ATTEMPT=0
+ATTEMPT_PROMPT="$PROMPT"
+
+while :; do
+  ATTEMPT=$((ATTEMPT + 1))
+  if [[ "$MAX_ATTEMPTS" -gt 0 ]] && (( ATTEMPT > MAX_ATTEMPTS )); then
+    echo "[TASKMASTER] Task $TASK_ID exceeded max attempts ($MAX_ATTEMPTS). Giving up." >&2
+    exit 1
   fi
 
-  OUTPUT=$(timeout "$TIMEOUT" bash -c \
-    "${WORKDIR_FLAG}opencode run '$(echo "$PROMPT" | sed "s/'/'\\''/g')" ${VARIANT_FLAG} ${MODEL_FLAG} 2>&1) || true
+  if [[ "$MAX_ATTEMPTS" -gt 0 ]]; then
+    printf '[TASKMASTER (%d/%d)] Running task %s\n' \
+      "$ATTEMPT" "$MAX_ATTEMPTS" "$TASK_ID" >&2
+  else
+    printf '[TASKMASTER] Running task %s (attempt %d)\n' \
+      "$TASK_ID" "$ATTEMPT" >&2
+  fi
 
-  LAST_OUTPUT="$OUTPUT"
+  build_cmd "$ATTEMPT_PROMPT"
 
-  # Check if task completed (timeout, crash, or done signal)
-  EXIT_CODE=$?
-  
-  if is_done "$OUTPUT"; then
+  # Capture the real exit status: an `if` condition keeps `set -e` from
+  # aborting on a failing run, and no intervening assignment resets $?.
+  if LAST_OUTPUT="$(run_attempt)"; then
+    EXIT_CODE=0
+  else
+    EXIT_CODE=$?
+  fi
+
+  if is_done "$LAST_OUTPUT"; then
     echo "[TASKMASTER] Task $TASK_ID: done signal detected." >&2
     exit 0
   fi
 
-  # Check for timeout or hard failure
-  if [[ $EXIT_CODE -eq 124 ]]; then
+  if (( EXIT_CODE == 124 )); then
     echo "[TASKMASTER] Task $TASK_ID timed out after ${TIMEOUT}s." >&2
-  elif [[ $EXIT_CODE -ne 0 ]]; then
+  elif (( EXIT_CODE != 0 )); then
     echo "[TASKMASTER] Task $TASK_ID failed with exit code $EXIT_CODE." >&2
   fi
 
-  # Check if we should retry or give up
-  if [[ "$MAX_RETRIES" -gt 0 ]] && [[ "$RETRY" -ge "$MAX_RETRIES" ]]; then
-    echo "[TASKMASTER] Task $TASK_ID exceeded max retries ($MAX_RETRIES). Giving up." >&2
-    exit 1
-  fi
-  
-  # If no done signal and we can retry, inject compliance prompt for next attempt
-  if [[ -n "${build_taskmaster_compliance_prompt:-}" ]]; then
+  # On retry, re-anchor the model with the compliance prompt and done token.
+  if declare -F build_taskmaster_compliance_prompt >/dev/null; then
+    GUARD="$(build_taskmaster_compliance_prompt "$DONE_SIGNAL")"
+    ATTEMPT_PROMPT="${PROMPT}"$'\n\n'"${GUARD}"
     echo "[TASKMASTER] Injecting completion guard for task $TASK_ID..." >&2
   fi
-
 done
