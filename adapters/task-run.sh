@@ -48,7 +48,7 @@ echo ""
 
 FAILED=0
 PASSED=0
-SKIPPED=0
+FAILED_TASKS=()
 
 for i in $(seq 0 $((TASK_COUNT - 1))); do
   TASK_ID=$(jq -r ".tasks[$i].id" "$TASKS_FILE")
@@ -60,12 +60,12 @@ for i in $(seq 0 $((TASK_COUNT - 1))); do
   
   FULL_PROMPT="$PROMPT"
   if [[ -n "$REQUIREMENTS" ]]; then
-    FULL_PROMPT="${FULL_PROMPT}\n\nRequirements:\n${REQUIREMENTS}"
+    FULL_PROMPT+=$'\n\nRequirements:\n'"${REQUIREMENTS}"
   fi
   
   ACCEPTANCE=$(jq -r ".tasks[$i].acceptance_criteria[]? // empty" "$TASKS_FILE")
   if [[ -n "$ACCEPTANCE" ]]; then
-    FULL_PROMPT="${FULL_PROMPT}\n\nAcceptance criteria (verify each is met):\n${ACCEPTANCE}"
+    FULL_PROMPT+=$'\n\nAcceptance criteria (verify each is met):\n'"${ACCEPTANCE}"
   fi
 
   echo "── Task $TASK_ID ──"
@@ -82,6 +82,7 @@ for i in $(seq 0 $((TASK_COUNT - 1))); do
     PASSED=$((PASSED + 1))
   else
     echo "✗ FAILED: $TASK_ID"
+    FAILED_TASKS+=("$TASK_ID")
     FAILED=$((FAILED + 1))
   fi
 
@@ -90,13 +91,12 @@ done
 
 echo "=== Summary ==="
 echo "Passed: $PASSED / $((PASSED + FAILED))"
-if [[ "$FAILED" -gt 0 ]]; then
+if [[ ${#FAILED_TASKS[@]} -gt 0 ]]; then
   echo "Failed tasks:"
-  for i in $(seq 0 $((TASK_COUNT - 1))); do
-    TASK_ID=$(jq -r ".tasks[$i].id" "$TASKS_FILE")
-    # Check if this task failed by looking at the count
-    :
+  for failed_id in "${FAILED_TASKS[@]}"; do
+    echo "  - $failed_id"
   done
 fi
 
-exit $FAILED
+if [[ "$FAILED" -gt 0 ]]; then exit 1; fi
+exit 0
