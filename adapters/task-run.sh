@@ -38,6 +38,18 @@ if [[ ! -f "$TASKS_FILE" ]]; then
   exit 4
 fi
 
+if ! command -v jq >/dev/null 2>&1; then
+  echo "jq is required to parse the task file." >&2
+  exit 1
+fi
+
+# Validate the shape up front: `jq '.tasks | length'` also succeeds for
+# missing/null/object values, which otherwise fails cryptically mid-loop.
+if ! jq -e '.tasks | type == "array"' "$TASKS_FILE" >/dev/null 2>&1; then
+  echo "Task file must contain a 'tasks' array: $TASKS_FILE" >&2
+  exit 4
+fi
+
 # Parse task list using jq
 TASK_COUNT=$(jq '.tasks | length' "$TASKS_FILE")
 echo "=== Taskmaster OpenCode Runner ==="
