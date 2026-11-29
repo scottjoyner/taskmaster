@@ -157,6 +157,9 @@ Adapter implementations for different coding agents:
 - `TASKMASTER_MAX`:
   - Hook checks: default `0` (unlimited stop-block warnings).
   - OpenCode adapters: default `3` attempts; `0` opts in to unlimited attempts.
+- `TASKMASTER_RETRY_DELAY`: base seconds of backoff between OpenCode retries
+  (default `0`); the delay doubles on each retry.
+- `TASKMASTER_RETRY_MAX_DELAY`: cap in seconds for that backoff (default `30`).
 
 ## Uninstall
 

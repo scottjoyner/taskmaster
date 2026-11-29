@@ -39,7 +39,9 @@ Options:
   --variant    Reasoning effort level: minimal, high, max (default: minimal)
   --model      Override model (e.g., openrouter/anthropic/claude-sonnet-4)
 Environment:
-  TASKMASTER_MAX  Maximum attempts (default: 3; 0 = unlimited)
+  TASKMASTER_MAX             Maximum attempts (default: 3; 0 = unlimited)
+  TASKMASTER_RETRY_DELAY     Base backoff seconds between retries (default: 0)
+  TASKMASTER_RETRY_MAX_DELAY Backoff cap in seconds (default: 30)
 USAGE
 }
 
@@ -76,6 +78,40 @@ if [[ ! "$MAX_ATTEMPTS" =~ ^(0|[1-9][0-9]*)$ ]]; then
   echo "TASKMASTER_MAX must be a non-negative integer (got: $MAX_ATTEMPTS)." >&2
   exit 4
 fi
+
+# Retry backoff: the base delay doubles on each retry and is clamped to a cap.
+# The default base of 0 keeps the adapter's historical no-wait behavior.
+RETRY_DELAY="${TASKMASTER_RETRY_DELAY:-0}"
+RETRY_MAX_DELAY="${TASKMASTER_RETRY_MAX_DELAY:-30}"
+for setting in "TASKMASTER_RETRY_DELAY:$RETRY_DELAY" \
+               "TASKMASTER_RETRY_MAX_DELAY:$RETRY_MAX_DELAY"; do
+  name="${setting%%:*}"
+  value="${setting#*:}"
+  if [[ ! "$value" =~ ^(0|[1-9][0-9]*)$ ]]; then
+    echo "$name must be a non-negative integer (got: $value)." >&2
+    exit 4
+  fi
+done
+
+compute_retry_delay() {
+  local attempt="$1"
+  local delay="$RETRY_DELAY"
+  local i
+
+  if (( delay == 0 || RETRY_MAX_DELAY == 0 )); then
+    printf '0'
+    return
+  fi
+  # Double once per completed attempt, stopping as soon as the cap is reached
+  # so a long run of failures cannot overflow bash's integer arithmetic.
+  for (( i = 1; i < attempt && delay < RETRY_MAX_DELAY; i++ )); do
+    delay=$(( delay * 2 ))
+  done
+  if (( delay > RETRY_MAX_DELAY )); then
+    delay="$RETRY_MAX_DELAY"
+  fi
+  printf '%s' "$delay"
+}
 
 DONE_SIGNAL="${DONE_PREFIX}::${TASK_ID}"
 
@@ -152,5 +188,16 @@ while :; do
     GUARD="$(build_taskmaster_compliance_prompt "$DONE_SIGNAL")"
     ATTEMPT_PROMPT="${PROMPT}"$'\n\n'"${GUARD}"
     echo "[TASKMASTER] Injecting completion guard for task $TASK_ID..." >&2
+  fi
+
+  # Wait only when another attempt will actually happen. The sleep is skipped
+  # after the final allowed attempt (and entirely when the base delay is 0).
+  if [[ "$MAX_ATTEMPTS" -eq 0 ]] || (( ATTEMPT < MAX_ATTEMPTS )); then
+    SLEEP_SECONDS="$(compute_retry_delay "$ATTEMPT")"
+    if (( SLEEP_SECONDS > 0 )); then
+      printf '[TASKMASTER] Backing off %ss before retry %d.\n' \
+        "$SLEEP_SECONDS" "$((ATTEMPT + 1))" >&2
+      sleep "$SLEEP_SECONDS"
+    fi
   fi
 done
