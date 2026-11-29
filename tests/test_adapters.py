@@ -380,6 +380,73 @@ def test_batch_runner_success_and_empty_cases(
     assert len(invocations(stub_dir)) == len(tasks["tasks"])
 
 
+@pytest.mark.parametrize(
+    "extra_args, expected_message",
+    [
+        ([], "Usage:"),
+        (["--bogus"], "Unknown: --bogus"),
+        (["--timeout"], "Missing value for --timeout."),
+        (["--variant"], "Missing value for --variant."),
+        (["--model"], "Missing value for --model."),
+    ],
+)
+def test_batch_runner_rejects_bad_arguments_before_spawning(
+    tmp_path: Path, extra_args: list[str], expected_message: str
+) -> None:
+    """Batch-runner usage errors must be clean exit 4, not shell unbound-variable failures."""
+    env, stub_dir = stub_env(tmp_path)
+    tasks_path = tmp_path / "tasks.json"
+    tasks_path.write_text('{"tasks": []}', encoding="utf-8")
+
+    args = [BATCH_ADAPTER] if not extra_args else [BATCH_ADAPTER, tasks_path, *extra_args]
+    result = run(args, env)
+
+    assert result.returncode == 4
+    assert expected_message in result.stderr
+    assert not invocations(stub_dir), "invalid usage must not spawn the adapter"
+
+
+def test_batch_runner_rejects_missing_task_file(tmp_path: Path) -> None:
+    env, stub_dir = stub_env(tmp_path)
+    missing = tmp_path / "does-not-exist.json"
+
+    result = run([BATCH_ADAPTER, missing], env)
+
+    assert result.returncode == 4
+    assert f"Task file not found: {missing}" in result.stderr
+    assert not invocations(stub_dir)
+
+
+def test_batch_runner_forwards_each_tasks_workdir(tmp_path: Path) -> None:
+    """A task's workdir reaches the adapter, which runs opencode inside it."""
+    env, stub_dir = stub_env(tmp_path)
+    env["TASKMASTER_MAX"] = "1"
+    work1 = tmp_path / "work1"
+    work2 = tmp_path / "work2"
+    work1.mkdir()
+    work2.mkdir()
+    tasks = {
+        "tasks": [
+            {"id": "w1", "description": "emit TASKMASTER_DONE::w1", "workdir": str(work1)},
+            {"id": "w2", "description": "emit TASKMASTER_DONE::w2", "workdir": str(work2)},
+        ]
+    }
+    tasks_path = tmp_path / "tasks.json"
+    tasks_path.write_text(json.dumps(tasks), encoding="utf-8")
+
+    result = run([BATCH_ADAPTER, tasks_path], env)
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "Passed: 2 / 2" in result.stdout
+    assert (stub_dir / "cwd.1").read_text().strip() == str(work1.resolve())
+    assert (stub_dir / "cwd.2").read_text().strip() == str(work2.resolve())
+    # workdir is consumed by the adapter, not appended to the opencode argv.
+    assert invocations(stub_dir) == [
+        ["run", "emit TASKMASTER_DONE::w1", "--variant", "minimal"],
+        ["run", "emit TASKMASTER_DONE::w2", "--variant", "minimal"],
+    ]
+
+
 def install_codex_sandbox(tmp_path: Path) -> tuple[Path, Path, dict[str, str]]:
     """Copy the wrapper into tmp_path so its hooks can be replaced by stubs."""
     env = base_env(tmp_path)

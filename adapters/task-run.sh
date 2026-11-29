@@ -19,6 +19,14 @@ fi
 
 TASKS_FILE="$1"; shift
 
+need_value() {
+  if [[ $# -lt 2 ]]; then
+    printf 'Missing value for %s.\n' "$1" >&2
+    exit 4
+  fi
+  VALUE="$2"
+}
+
 # Defaults
 TIMEOUT=300
 VARIANT="minimal"
@@ -26,9 +34,9 @@ MODEL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --timeout) TIMEOUT="$2"; shift 2 ;;
-    --variant) VARIANT="$2"; shift 2 ;;
-    --model)   MODEL="$2"; shift 2 ;;
+    --timeout) need_value "$@"; TIMEOUT="$VALUE"; shift 2 ;;
+    --variant) need_value "$@"; VARIANT="$VALUE"; shift 2 ;;
+    --model)   need_value "$@"; MODEL="$VALUE"; shift 2 ;;
     *)         echo "Unknown: $1" >&2; exit 4 ;;
   esac
 done
