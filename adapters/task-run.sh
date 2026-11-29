@@ -46,6 +46,46 @@ if [[ ! -f "$TASKS_FILE" ]]; then
   exit 4
 fi
 
+# Validate the whole task contract before spawning any adapter. A malformed
+# task would otherwise surface as a literal "null" id/description (and a
+# TASKMASTER_DONE::null token), or as a mid-batch jq/arithmetic failure after
+# earlier tasks have already run.
+CONTRACT_ERROR="$(
+  jq -r '
+    def bad_optional_array($v):
+      if $v == null then false
+      elif ($v | type) != "array" then true
+      else any($v[]; type != "string")
+      end;
+
+    if type != "object" then "tasks file root must be an object"
+    elif (.tasks | type) != "array" then "tasks must be an array"
+    else
+      (first(
+        .tasks | to_entries[]
+        | .key as $i
+        | .value as $t
+        | if ($t | type) != "object" then "tasks[\($i)] must be an object"
+          elif (($t.id | type) != "string") or (($t.id | length) == 0) then
+            "tasks[\($i)].id must be a non-empty string"
+          elif (($t.description | type) != "string") or (($t.description | length) == 0) then
+            "tasks[\($i)].description must be a non-empty string"
+          elif bad_optional_array($t.requirements) then
+            "tasks[\($i)].requirements must be an array of strings"
+          elif bad_optional_array($t.acceptance_criteria) then
+            "tasks[\($i)].acceptance_criteria must be an array of strings"
+          elif ($t.workdir != null) and (($t.workdir | type) != "string") then
+            "tasks[\($i)].workdir must be a string"
+          else empty end
+      ) // "")
+    end
+  ' "$TASKS_FILE" 2>/dev/null || printf 'tasks file is not valid JSON'
+)"
+if [[ -n "$CONTRACT_ERROR" ]]; then
+  printf 'Invalid task contract: %s\n' "$CONTRACT_ERROR" >&2
+  exit 4
+fi
+
 # Parse task list using jq
 TASK_COUNT=$(jq '.tasks | length' "$TASKS_FILE")
 echo "=== Taskmaster OpenCode Runner ==="
