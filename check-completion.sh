@@ -56,15 +56,22 @@ transcript_has_done_signal() {
 
   [ -f "$transcript_path" ] || return 1
 
-  tail -400 "$transcript_path" 2>/dev/null \
-    | jq -Rr '
-        fromjson?
-        | select(.type == "response_item" and .payload.type == "message" and .payload.role == "assistant")
-        | .payload.content[]?
-        | select(.type == "output_text")
-        | .text // empty
-      ' 2>/dev/null \
-    | grep -Fq "$done_signal"
+  # Collect jq output before grepping: grep -q can exit on the first match and
+  # SIGPIPE jq, which makes this pipeline fail under `set -o pipefail` and
+  # silently hides an otherwise valid done signal.
+  local assistant_text
+  assistant_text="$(
+    tail -400 "$transcript_path" 2>/dev/null \
+      | jq -Rr '
+          fromjson?
+          | select(.type == "response_item" and .payload.type == "message" and .payload.role == "assistant")
+          | .payload.content[]?
+          | select(.type == "output_text")
+          | .text // empty
+        ' 2>/dev/null || true
+  )"
+
+  grep -Fq "$done_signal" <<<"$assistant_text"
 }
 
 # --- done signal detection ---
