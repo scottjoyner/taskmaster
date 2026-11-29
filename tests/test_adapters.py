@@ -351,6 +351,65 @@ def test_batch_runner_reports_actual_failed_task_ids(tmp_path: Path) -> None:
     assert "\nAcceptance criteria (verify each is met):\nfirst criterion" in calls[0][1]
 
 
+def failure_bullets(stdout: str) -> list[str]:
+    """Extract the ordered task IDs from the batch runner's summary section."""
+    section = stdout.split("Failed tasks:", 1)[1]
+    return [line[4:] for line in section.splitlines() if line.startswith("  - ")]
+
+
+def test_batch_runner_continues_after_mid_batch_failure(tmp_path: Path) -> None:
+    """A failing task must not abort the batch; later tasks still run and are tallied."""
+    env, stub_dir = stub_env(tmp_path)
+    env["TASKMASTER_MAX"] = "1"
+    tasks = {
+        "tasks": [
+            {"id": "fail-first", "description": "no done signal here"},
+            {"id": "pass-middle", "description": "emit TASKMASTER_DONE::pass-middle"},
+            {"id": "fail-last", "description": "still no done signal"},
+        ]
+    }
+    tasks_path = tmp_path / "tasks.json"
+    tasks_path.write_text(json.dumps(tasks), encoding="utf-8")
+
+    result = run([BATCH_ADAPTER, tasks_path], env)
+
+    assert result.returncode == 1
+    assert "Passed: 1 / 3" in result.stdout
+    status_lines = [
+        line for line in result.stdout.splitlines()
+        if "PASSED:" in line or "FAILED:" in line
+    ]
+    assert status_lines == [
+        "✗ FAILED: fail-first",
+        "✓ PASSED: pass-middle",
+        "✗ FAILED: fail-last",
+    ]
+    assert failure_bullets(result.stdout) == ["fail-first", "fail-last"]
+    assert len(invocations(stub_dir)) == 3, "every task must reach the adapter despite failures"
+
+
+def test_batch_runner_failure_summary_keeps_order_and_verbatim_ids(tmp_path: Path) -> None:
+    """Repeated IDs and IDs containing spaces are each reported exactly as given."""
+    env, stub_dir = stub_env(tmp_path)
+    env["TASKMASTER_MAX"] = "1"
+    tasks = {
+        "tasks": [
+            {"id": "dup", "description": "no signal"},
+            {"id": "id with spaces", "description": "no signal"},
+            {"id": "dup", "description": "no signal"},
+        ]
+    }
+    tasks_path = tmp_path / "tasks.json"
+    tasks_path.write_text(json.dumps(tasks), encoding="utf-8")
+
+    result = run([BATCH_ADAPTER, tasks_path], env)
+
+    assert result.returncode == 1
+    assert "Passed: 0 / 3" in result.stdout
+    assert failure_bullets(result.stdout) == ["dup", "id with spaces", "dup"]
+    assert len(invocations(stub_dir)) == 3
+
+
 @pytest.mark.parametrize(
     "tasks, expected_summary",
     [
