@@ -676,6 +676,28 @@ def test_check_completion_skips_short_subagent_transcripts(tmp_path: Path) -> No
     assert not (tmp_path / "taskmaster" / "sub").exists()
 
 
+@pytest.mark.skipif(not JQ_AVAILABLE, reason="jq required by check-completion.sh")
+def test_check_completion_expands_tilde_in_transcript_path(tmp_path: Path) -> None:
+    """A leading ~ in transcript_path must expand to HOME before the hook reads it."""
+    env = hook_env(tmp_path)
+    home = tmp_path / "home"
+    transcript = home / "tilde-transcript.jsonl"
+    make_transcript(transcript, "TASKMASTER_DONE::tilde")
+    payload = {
+        "session_id": "tilde",
+        "transcript_path": "~/tilde-transcript.jsonl",
+        "last_assistant_message": "",
+    }
+
+    result = run_hook(payload, env)
+
+    # Without expansion the literal "~/..." path does not exist, so the done
+    # signal in the transcript would never be seen and the hook would block.
+    assert result.returncode == 0
+    assert result.stdout.strip() == ""
+    assert not (tmp_path / "taskmaster" / "tilde").exists()
+
+
 def install_hook_variant(tmp_path: Path) -> tuple[Path, dict[str, str]]:
     """Copy the installed hook into a tmp skill tree with a stubbed prompt source."""
     env = base_env(tmp_path)
@@ -756,3 +778,27 @@ def test_installed_check_completion_canonical_max_bound_still_fires(
     assert final.returncode == 0
     assert final.stdout.strip() == ""
     assert not (tmp_path / "taskmaster" / f"installed-bounded-{max_blocks}").exists()
+
+
+@pytest.mark.skipif(not JQ_AVAILABLE, reason="jq required by check-completion.sh")
+def test_installed_check_completion_expands_tilde_in_transcript_path(tmp_path: Path) -> None:
+    """The installed hook must read a ~-prefixed transcript_path from HOME."""
+    hook, env = install_hook_variant(tmp_path)
+    env["TASKMASTER_MAX"] = "2"
+    home = tmp_path / "home"
+    transcript = home / "installed-tilde.jsonl"
+    make_transcript(transcript, None, errors=True)
+    payload = {
+        "session_id": "installed-tilde",
+        "transcript_path": "~/installed-tilde.jsonl",
+        "last_assistant_message": "not done",
+    }
+
+    decision = json.loads(run_hook(payload, env, hook).stdout)
+
+    assert decision["decision"] == "block"
+    assert "(1/2)" in decision["reason"]
+    # The error preamble is derived from the transcript tail, so its presence
+    # proves the ~-prefixed path was expanded and the file was actually read.
+    assert "Recent tool errors were detected." in decision["reason"]
+    assert (tmp_path / "taskmaster" / "installed-tilde").read_text().strip() == "1"
