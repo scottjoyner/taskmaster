@@ -69,6 +69,21 @@ done
 if [[ -z "$TASK_ID" ]]; then
   echo "Missing --task-id." >&2; exit 4
 fi
+
+# Normalize the task id before it is embedded in the done signal. Callers
+# (including task-run.sh) may pass an id with incidental surrounding
+# whitespace; the agent echoes the canonical id, so the token must use that
+# same canonical form. Embedded line breaks or the "::" delimiter would make
+# grep -F matching ambiguous and are rejected instead of silently accepted.
+TASK_ID="${TASK_ID#"${TASK_ID%%[![:space:]]*}"}"
+TASK_ID="${TASK_ID%"${TASK_ID##*[![:space:]]}"}"
+if [[ -z "$TASK_ID" ]]; then
+  echo "Missing --task-id." >&2; exit 4
+fi
+if [[ "$TASK_ID" == *"::"* || "$TASK_ID" == *$'\n'* || "$TASK_ID" == *$'\r'* ]]; then
+  echo 'Task id must not contain "::" or line breaks.' >&2; exit 4
+fi
+
 if [[ -z "$PROMPT" ]]; then
   echo "Missing --prompt." >&2; exit 4
 fi
